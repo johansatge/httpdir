@@ -3,6 +3,8 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import path from 'path'
 import os from 'os'
+import http from 'http'
+import { brotliDecompressSync, gunzipSync } from 'zlib'
 import { promises as fsp } from 'fs'
 import * as httpdir from '../src/server.js'
 
@@ -49,6 +51,32 @@ describe('Server', () => {
     expect(html).toContain('href="responses.test.js"')
     expect(response.headers.get('content-type')).toEqual('text/html')
   })
+  test.each([
+    ['gzip', 'gzip', gunzipSync],
+    ['br, gzip', 'br', brotliDecompressSync],
+  ])('Compresses directory listings for %s', async (acceptEncoding, encoding, decompress) => {
+    const identity = await fetch('http://localhost:8585', { headers: { 'Accept-Encoding': 'identity' } })
+    const html = await identity.text()
+    const result = await new Promise((resolve, reject) => {
+      http.get('http://localhost:8585', { headers: { 'Accept-Encoding': acceptEncoding } }, (response) => {
+        const chunks = []
+        response.on('data', (chunk) => chunks.push(chunk))
+        response.on('end', () => resolve({ response, body: Buffer.concat(chunks) }))
+        response.on('error', reject)
+      }).on('error', reject)
+    })
+    expect(result.response.statusCode).toEqual(200)
+    expect(result.response.headers['content-encoding']).toEqual(encoding)
+    expect(result.response.headers.vary).toEqual('Accept-Encoding')
+    expect(decompress(result.body).toString()).toEqual(html)
+  })
+  test('Rejects directory listings when no encoding is acceptable', async () => {
+    const response = await fetch('http://localhost:8585', {
+      headers: { 'Accept-Encoding': 'br;q=0, gzip;q=0, identity;q=0' },
+    })
+    expect(response.status).toEqual(406)
+    expect(response.headers.get('vary')).toEqual('Accept-Encoding')
+  })
 })
 
 describe('Server', () => {
@@ -59,7 +87,7 @@ describe('Server', () => {
   })
   afterAll(() => server.stop())
   test('Serves a file', async () => {
-    const response = await fetch('http://localhost:8686/responses.test.js')
+    const response = await fetch('http://localhost:8686/responses.test.js', { headers: { 'Accept-Encoding': 'identity' } })
     const js = await response.text()
     const fileStat = await fsp.stat(path.join(import.meta.dirname, 'responses.test.js'))
     expect(response.status).toEqual(200)
@@ -67,6 +95,31 @@ describe('Server', () => {
     expect(response.headers.get('content-type')).toEqual('application/javascript; charset=utf-8')
     expect(response.headers.get('content-length')).toEqual(String(fileStat.size))
     expect(response.headers.get('accept-ranges')).toEqual('bytes')
+  })
+  test.each([
+    ['gzip', 'gzip'],
+    ['br, gzip', 'br'],
+    ['br;q=0.3, gzip;q=0.8', 'gzip'],
+    ['br;q=0, gzip;q=1', 'gzip'],
+    ['br;q=0, *;q=1', 'gzip'],
+    ['gzip;q=0.5, identity;q=1', null],
+    ['gzip;q=0, br;q=0', null],
+  ])('Negotiates compression for %s', async (acceptEncoding, expectedEncoding) => {
+    const response = await fetch('http://localhost:8686/responses.test.js', {
+      headers: { 'Accept-Encoding': acceptEncoding },
+    })
+    expect(response.status).toEqual(200)
+    expect(response.headers.get('content-encoding')).toEqual(expectedEncoding)
+    expect(response.headers.get('vary')).toEqual('Accept-Encoding')
+    if (expectedEncoding) expect(response.headers.get('content-length')).toBeNull()
+    expect(await response.text()).toContain('This is a comment to be tested')
+  })
+  test('Rejects a request when no available encoding is acceptable', async () => {
+    const response = await fetch('http://localhost:8686/responses.test.js', {
+      headers: { 'Accept-Encoding': 'gzip;q=0, br;q=0, identity;q=0' },
+    })
+    expect(response.status).toEqual(406)
+    expect(response.headers.get('vary')).toEqual('Accept-Encoding')
   })
 })
 
@@ -79,7 +132,7 @@ describe('Server', () => {
   afterAll(() => server.stop())
   test('Serves a file with bytes range support', async () => {
     const response = await fetch('http://localhost:8787/responses.test.js', {
-      headers: { Range: 'bytes=2-100' }
+      headers: { Range: 'bytes=2-100', 'Accept-Encoding': 'br, gzip' }
     })
     const js = await response.text()
     const fileStat = await fsp.stat(path.join(import.meta.dirname, 'responses.test.js'))
@@ -89,6 +142,7 @@ describe('Server', () => {
     expect(response.headers.get('content-length')).toEqual('99')
     expect(response.headers.get('content-range')).toEqual(`bytes 2-100/${fileStat.size}`)
     expect(response.headers.get('accept-ranges')).toEqual('bytes')
+    expect(response.headers.get('content-encoding')).toBeNull()
   })
 })
 
@@ -151,6 +205,7 @@ describe('Server', () => {
     tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'httpdir-test-'))
     await fsp.writeFile(path.join(tmpDir, '<foo>.txt'), 'hello')
     await fsp.writeFile(path.join(tmpDir, 'file"name.txt'), 'hello')
+    await fsp.writeFile(path.join(tmpDir, 'image.png'), Buffer.alloc(2048))
     server = httpdir.createServer({ basePath: tmpDir, httpPort: 9393 })
     await start(server)
   })
@@ -178,6 +233,22 @@ describe('Server', () => {
     const response = await fetch('http://localhost:9393/file%22name.txt')
     expect(response.status).toEqual(200)
     expect(await response.text()).toEqual('hello')
+  })
+  test('Compresses small text files', async () => {
+    const response = await fetch('http://localhost:9393/%3Cfoo%3E.txt', {
+      headers: { 'Accept-Encoding': 'br, gzip' },
+    })
+    expect(response.status).toEqual(200)
+    expect(response.headers.get('content-encoding')).toEqual('br')
+    expect(await response.text()).toEqual('hello')
+  })
+  test('Does not compress already compressed files', async () => {
+    const response = await fetch('http://localhost:9393/image.png', {
+      headers: { 'Accept-Encoding': 'br, gzip' },
+    })
+    expect(response.status).toEqual(200)
+    expect(response.headers.get('content-encoding')).toBeNull()
+    await response.arrayBuffer()
   })
 })
 
