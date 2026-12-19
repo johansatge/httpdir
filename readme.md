@@ -48,6 +48,8 @@ httpdir ~/Desktop 8090
 
 Default path is `.`, default port is `8080`.
 
+Text-based files and directory listings are compressed with Brotli or gzip when supported by the client. Byte-range responses are sent without compression.
+
 ### Node module
 
 Import `httpdir` and create a server:

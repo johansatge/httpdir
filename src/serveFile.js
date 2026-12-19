@@ -3,6 +3,7 @@ import { promises as fsp } from 'fs'
 import path from 'path'
 import { getMimeType, isUtf8 } from './mimeType.js'
 import { nameAndVersion } from './log.js'
+import { getEncoding, createCompressor, isCompressible } from './compression.js'
 
 export {
   serveFile,
@@ -38,6 +39,13 @@ async function serveFile({ basePath, requestedPath, fileStat, request, response 
   if (await isUtf8(path.join(basePath, requestedPath))) {
     contentType = `${contentType}; charset=utf-8`
   }
+  const canCompress = !requestedRange && isCompressible(contentType)
+  const encoding = getEncoding(request.headers['accept-encoding'], canCompress)
+  if (!encoding) {
+    response.writeHead(406, { 'Vary': 'Accept-Encoding', 'X-Served-By': nameAndVersion() })
+    response.end()
+    return { httpCode: 406 }
+  }
   const responseHeaders = {
     'Content-Type': contentType,
     'Cache-Control': 'no-cache, no-store',
@@ -45,19 +53,29 @@ async function serveFile({ basePath, requestedPath, fileStat, request, response 
     // to enable byte-range requests for media files (not just on range responses)
     'Accept-Ranges': 'bytes',
     'X-Served-By': nameAndVersion(),
+    'Vary': 'Accept-Encoding',
   }
   if (requestedRange) {
     // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Range
     responseHeaders['Content-Length'] = rangeEnd - rangeStart + 1
     responseHeaders['Content-Range'] = `bytes ${rangeStart}-${rangeEnd}/${fileStat.size}`
-  } else {
+  } else if (encoding === 'identity') {
     responseHeaders['Content-Length'] = fileStat.size
+  } else {
+    responseHeaders['Content-Encoding'] = encoding
   }
   const httpCode = requestedRange ? 206 : 200
   response.writeHead(httpCode, responseHeaders)
   const readStreamOptions = requestedRange ? { start: rangeStart, end: rangeEnd } : undefined
   const readStream = fs.createReadStream(path.join(basePath, requestedPath), readStreamOptions)
-  readStream.pipe(response)
+  if (encoding === 'identity') {
+    readStream.pipe(response)
+  } else {
+    const compressor = createCompressor(encoding, response)
+    readStream.on('error', () => response.destroy())
+    response.on('close', () => readStream.destroy())
+    readStream.pipe(compressor)
+  }
   return { httpCode }
 }
 

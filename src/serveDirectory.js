@@ -2,6 +2,7 @@ import { promises as fsp } from 'fs'
 import path from 'path'
 import pkg from '../package.json' with { type: 'json' }
 import { nameAndVersion } from './log.js'
+import { getEncoding, createCompressor } from './compression.js'
 
 export {
   serveDirectory,
@@ -12,24 +13,39 @@ let cachedDirTemplate = null
 /**
  * Serve a directory (HTML template with a list of files and current directory parts)
  */
-async function serveDirectory({ basePath, requestedPath, response }) {
+async function serveDirectory({ basePath, requestedPath, request, response }) {
   const dirPath = path.join(basePath, requestedPath)
   const [dirTemplate, filesList] = await Promise.all([
     loadDirTemplate(),
     getFilesList({ dirPath, withBackLink: requestedPath !== '/' }),
   ])
-  response.writeHead(200, {
-    'Content-Type': 'text/html',
-    'Cache-Control': 'no-cache, no-store',
-    'X-Served-By': nameAndVersion(),
-  })
-  response.end(renderTemplate(dirTemplate, {
+  const html = renderTemplate(dirTemplate, {
     dirPath,
     pathParts: getPathParts({ basePath, requestedPath }),
     filesList,
     footerText: nameAndVersion(),
     footerLink: pkg.repository.url,
-  }))
+  })
+  const encoding = getEncoding(request.headers['accept-encoding'], true)
+  const headers = {
+    'Content-Type': 'text/html',
+    'Cache-Control': 'no-cache, no-store',
+    'X-Served-By': nameAndVersion(),
+    'Vary': 'Accept-Encoding',
+  }
+  if (!encoding) {
+    response.writeHead(406, headers)
+    response.end()
+    return { httpCode: 406 }
+  }
+  if (encoding !== 'identity') headers['Content-Encoding'] = encoding
+  response.writeHead(200, headers)
+  if (encoding === 'identity') {
+    response.end(html)
+  } else {
+    const compressor = createCompressor(encoding, response)
+    compressor.end(html)
+  }
   return { httpCode: 200 }
 }
 

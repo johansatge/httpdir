@@ -109,7 +109,7 @@ function createServer({ basePath = '.', httpPort = 8080 } = {}) {
       const fileStat = await fsp.stat(realPath)
       // Serve a directory listing
       if (fileStat.isDirectory()) {
-        const { httpCode } = await serveDirectory({ basePath, requestedPath, response })
+        const { httpCode } = await serveDirectory({ basePath, requestedPath, request, response })
         callbacks.onResponse({ requestedPath, requestedMethod: 'GET', httpCode })
         return
       }
